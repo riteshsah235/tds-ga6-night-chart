@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import os
 import re
 import subprocess
@@ -175,16 +176,32 @@ JS_TIP = r"""
 """
 
 
+SCALES = {"k": 1_000.0, "m": 1_000_000.0, "b": 1_000_000_000.0}
+
+
 def num(value):
+    """Parse a number the way a chart label or tooltip shows it.
+
+    Handles currency symbols, thousands separators, and K/M/B suffixes, so
+    "$12.3K" becomes 12300 rather than 12.3.
+    """
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
         return float(value)
     if isinstance(value, str):
         cleaned = re.sub(r"[\s,$₹€£]", "", value)
-        if re.fullmatch(r"-?\d+(\.\d+)?", cleaned):
-            return float(cleaned)
+        match = re.fullmatch(r"(-?\d+(?:\.\d+)?)([KkMmBb])?", cleaned)
+        if not match:
+            return None
+        scale = SCALES.get((match.group(2) or "").lower(), 1.0)
+        return float(match.group(1)) * scale
     return None
+
+
+def whole(value: float) -> int:
+    """Round to the nearest whole dollar, half away from zero (never truncate)."""
+    return int(math.floor(value + 0.5)) if value >= 0 else -int(math.floor(-value + 0.5))
 
 
 def walk(obj):
@@ -215,22 +232,38 @@ def direct_values(objs) -> dict:
                         vals[code] = (pref or [n for _, n in nums])[-1]
                 if len(vals) > len(best):
                     best = vals
+    # Parallel arrays: a list of date codes plus one or more numeric lists of the
+    # same length (Chart.js labels + dataset, Plotly x + y, ECharts axis + series).
+    # A chart may carry several series (forecast, target), so a series whose name
+    # says revenue wins over whichever list happens to come first.
     for root in objs:
         for obj in walk(root):
             if not isinstance(obj, dict):
                 continue
-            for value in obj.values():
-                if isinstance(value, list) and len(value) >= 3 and all(isinstance(c, str) and CODE.match(c) for c in value):
-                    for sub in walk(obj):
-                        if isinstance(sub, list) and sub is not value and len(sub) == len(value) and all(num(n) is not None for n in sub):
-                            vals = {c: num(n) for c, n in zip(value, sub)}
-                            if len(vals) > len(best):
-                                best = vals
-                            break
+            for labels in obj.values():
+                if not (isinstance(labels, list) and len(labels) >= 3
+                        and all(isinstance(c, str) and CODE.match(c) for c in labels)):
+                    continue
+                candidates = []
+                for holder in walk(obj):
+                    if not isinstance(holder, dict):
+                        continue
+                    label = " ".join(str(holder.get(k, "")) for k in ("label", "name", "title", "id", "series"))
+                    for key, series in holder.items():
+                        if (isinstance(series, list) and series is not labels and len(series) == len(labels)
+                                and all(num(n) is not None for n in series)):
+                            candidates.append((f"{label} {key}", series))
+                if not candidates:
+                    continue
+                preferred = [c for c in candidates if re.search(r"rev|sales|income|amount|turnover", c[0], re.I)]
+                chosen = (preferred or candidates)[0][1]
+                vals = {c: num(n) for c, n in zip(labels, chosen)}
+                if len(vals) > len(best):
+                    best = vals
     return best
 
 
-TEXT_PAIR = re.compile(r"\b(D\d{1,3})\b[^0-9A-Za-z\-]{0,25}?([$₹€£]?\s*-?\d[\d,]*(?:\.\d+)?)")
+TEXT_PAIR = re.compile(r"\b(D\d{1,3})\b[^0-9A-Za-z\-]{0,25}?([$₹€£]?\s*-?\d[\d,]*(?:\.\d+)?\s*[KkMmBb]?)")
 
 
 def text_values(strings) -> dict:
@@ -244,13 +277,14 @@ def text_values(strings) -> dict:
 
 
 def expected_codes(objs) -> set:
-    best: set = set()
+    """Every date code that appears in any label or x-axis list, so a code that
+    only shows up in one structure still counts as required."""
+    codes: set = set()
     for root in objs:
         for obj in walk(root):
             if isinstance(obj, list) and len(obj) >= 3 and all(isinstance(c, str) and CODE.match(c) for c in obj):
-                if len(obj) > len(best):
-                    best = set(obj)
-    return best
+                codes |= set(obj)
+    return codes
 
 
 def find_assignment(objs, text: str):
@@ -432,7 +466,7 @@ def extract() -> dict:
             raise RuntimeError(f"only {len(values)} of {len(expected)} date codes read; refusing to submit a partial answer")
     if not values or not assignment:
         raise RuntimeError(f"could not extract assignment/values (assignment={assignment!r}, dates={len(values)})")
-    return {"assignment": assignment, "values": {k: int(round(v)) for k, v in sorted(values.items())}}
+    return {"assignment": assignment, "values": {k: whole(v) for k, v in sorted(values.items())}}
 
 
 # ------------------------------------------------------------------ publish
